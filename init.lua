@@ -1,5 +1,4 @@
---- === TandemSpaces ==
---- === TandemSpaces ===
+--- === TandemSpaces =
 ---
 --- Switch macOS Spaces across all connected monitors in tandem.
 
@@ -18,14 +17,15 @@ obj.startupDelay = 1.0
 obj.screenChangeDelay = 1.5
 obj.wrapAround = true
 obj.hopDelay = 0.4 -- Seconds between switching each screen (allows macOS animation to start)
+obj.reverseScreenOrder = false -- Set to true if Display 1 & 2 are swapped in macOS Desktop numbering
 
 -- Internal state
 obj._screenWatcher = nil
 
 local spaces = require("hs.spaces")
 
---- Helper: Return screens ordered the way macOS assigns Desktop numbers (Primary first, then left-to-right)
-local function getOrderedScreens()
+--- Helper: Return screens in macOS Mission Control order
+local function getOrderedScreens(reverse)
     local screens = hs.screen.allScreens()
     local primary = hs.screen.primaryScreen()
 
@@ -36,6 +36,14 @@ local function getOrderedScreens()
         if fa.x ~= fb.x then return fa.x < fb.x end
         return fa.y < fb.y
     end)
+
+    if reverse and #screens > 1 then
+        local reversed = {}
+        for i = #screens, 1, -1 do
+            table.insert(reversed, screens[i])
+        end
+        return reversed
+    end
 
     return screens
 end
@@ -76,7 +84,7 @@ end
 --- TandemSpaces:ensureMinimumSpaces([minSpaces])
 function obj:ensureMinimumSpaces(minSpaces)
     local targetMin = minSpaces or self.minSpaces
-    local screens = getOrderedScreens()
+    local screens = getOrderedScreens(self.reverseScreenOrder)
     local allSpaces = spaces.allSpaces()
 
     for _, screen in ipairs(screens) do
@@ -91,7 +99,7 @@ function obj:ensureMinimumSpaces(minSpaces)
     hs.timer.doAfter(0.5, function()
         local updatedSpaces = spaces.allSpaces()
         local needsManualAdd = false
-        for _, screen in ipairs(getOrderedScreens()) do
+        for _, screen in ipairs(getOrderedScreens(self.reverseScreenOrder)) do
             local userSpaces = getUserSpacesForScreen(updatedSpaces, screen:getUUID())
             if #userSpaces < targetMin then
                 needsManualAdd = true
@@ -106,22 +114,29 @@ function obj:ensureMinimumSpaces(minSpaces)
 end
 
 --- TandemSpaces:switchToSpace(targetIndex)
+--- Inspects activeSpaces() and switches only the monitors not currently on `targetIndex`.
 function obj:switchToSpace(targetIndex)
     local allSpaces = spaces.allSpaces()
-    local screens = getOrderedScreens()
+    local activeSpaces = spaces.activeSpaces()
+    local screens = getOrderedScreens(self.reverseScreenOrder)
     local actions = {}
     local globalOffset = 0
 
     for _, screen in ipairs(screens) do
-        local userSpaces = getUserSpacesForScreen(allSpaces, screen:getUUID())
+        local uuid = screen:getUUID()
+        local userSpaces = getUserSpacesForScreen(allSpaces, uuid)
+        local currentSpaceID = activeSpaces[uuid]
+
         if userSpaces[targetIndex] then
-            local globalDesktopNum = globalOffset + targetIndex
-            if globalDesktopNum <= 9 then
-                table.insert(actions, {
-                    screen = screen,
-                    mods = {"ctrl"},
-                    key = tostring(globalDesktopNum)
-                })
+            if currentSpaceID ~= userSpaces[targetIndex] then
+                local globalDesktopNum = globalOffset + targetIndex
+                if globalDesktopNum <= 9 then
+                    table.insert(actions, {
+                        screen = screen,
+                        mods = {"ctrl"},
+                        key = tostring(globalDesktopNum)
+                    })
+                end
             end
         end
         globalOffset = globalOffset + #userSpaces
@@ -133,53 +148,39 @@ function obj:switchToSpace(targetIndex)
 end
 
 --- TandemSpaces:stepSpace(direction)
+--- Steps forward (+1) or backward (-1) across all monitors, syncing to the primary screen's target index.
 function obj:stepSpace(direction)
     local allSpaces = spaces.allSpaces()
     local activeSpaces = spaces.activeSpaces()
-    local screens = getOrderedScreens()
-    local actions = {}
-    local globalOffset = 0
+    local screens = getOrderedScreens(self.reverseScreenOrder)
 
-    for _, screen in ipairs(screens) do
-        local uuid = screen:getUUID()
-        local userSpaces = getUserSpacesForScreen(allSpaces, uuid)
-        local currentSpaceID = activeSpaces[uuid]
-        local total = #userSpaces
+    if #screens == 0 then return end
 
-        if total > 0 and currentSpaceID then
-            local currentIndex = 1
-            for i, id in ipairs(userSpaces) do
-                if id == currentSpaceID then
-                    currentIndex = i
-                    break
-                end
-            end
+    -- Determine target index based on the primary screen so both monitors stay aligned
+    local primary = hs.screen.primaryScreen()
+    local primaryUUID = primary:getUUID()
+    local primarySpaces = getUserSpacesForScreen(allSpaces, primaryUUID)
+    local primaryCurrentID = activeSpaces[primaryUUID]
+    local total = #primarySpaces
 
-            local targetIndex = currentIndex + direction
-            if self.wrapAround then
-                targetIndex = ((targetIndex - 1) % total) + 1
-            else
-                targetIndex = math.max(1, math.min(total, targetIndex))
-            end
+    if total == 0 or not primaryCurrentID then return end
 
-            if targetIndex ~= currentIndex then
-                local globalDesktopNum = globalOffset + targetIndex
-                if globalDesktopNum <= 9 then
-                    table.insert(actions, {
-                        screen = screen,
-                        mods = {"ctrl"},
-                        key = tostring(globalDesktopNum)
-                    })
-                end
-            end
+    local currentIndex = 1
+    for i, id in ipairs(primarySpaces) do
+        if id == primaryCurrentID then
+            currentIndex = i
+            break
         end
-
-        globalOffset = globalOffset + total
     end
 
-    if #actions > 0 then
-        sendKeysToScreens(actions, self.hopDelay)
+    local targetIndex = currentIndex + direction
+    if self.wrapAround then
+        targetIndex = ((targetIndex - 1) % total) + 1
+    else
+        targetIndex = math.max(1, math.min(total, targetIndex))
     end
+
+    self:switchToSpace(targetIndex)
 end
 
 --- TandemSpaces:start()
