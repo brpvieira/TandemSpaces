@@ -1,3 +1,4 @@
+--- === TandemSpaces ==
 --- === TandemSpaces ===
 ---
 --- Switch macOS Spaces across all connected monitors in tandem.
@@ -7,8 +8,8 @@ obj.__index = obj
 
 -- Metadata
 obj.name = "TandemSpaces"
-obj.version = "1.1"
-obj.author = "User"
+obj.version = "1.0"
+obj.author = "Bernardo Vieira"
 obj.license = "MIT - https://opensource.org"
 
 -- Configuration
@@ -16,116 +17,182 @@ obj.minSpaces = 2
 obj.startupDelay = 1.0
 obj.screenChangeDelay = 1.5
 obj.wrapAround = true
+obj.hopDelay = 0.4 -- Seconds between switching each screen (allows macOS animation to start)
 
 -- Internal state
 obj._screenWatcher = nil
 
 local spaces = require("hs.spaces")
 
+--- Helper: Return screens ordered the way macOS assigns Desktop numbers (Primary first, then left-to-right)
+local function getOrderedScreens()
+    local screens = hs.screen.allScreens()
+    local primary = hs.screen.primaryScreen()
+
+    table.sort(screens, function(a, b)
+        if a:id() == primary:id() then return true end
+        if b:id() == primary:id() then return false end
+        local fa, fb = a:frame(), b:frame()
+        if fa.x ~= fb.x then return fa.x < fb.x end
+        return fa.y < fb.y
+    end)
+
+    return screens
+end
+
+--- Helper: Get sorted list of user space IDs for a given screen UUID
+local function getUserSpacesForScreen(allSpaces, uuid)
+    local raw = allSpaces[uuid] or {}
+    local userSpaces = {}
+    for _, id in ipairs(raw) do
+        if spaces.spaceType(id) == "user" then
+            table.insert(userSpaces, id)
+        end
+    end
+    return userSpaces
+end
+
+--- Helper: Send keystrokes to each monitor in sequence and restore cursor
+local function sendKeysToScreens(actions, hopDelay)
+    local originalPos = hs.mouse.absolutePosition()
+
+    for i, item in ipairs(actions) do
+        local frame = item.screen:frame()
+        local center = { x = frame.x + (frame.w / 2), y = frame.y + (frame.h / 2) }
+
+        hs.timer.doAfter(hopDelay * (i - 1), function()
+            hs.mouse.absolutePosition(center)
+            hs.timer.doAfter(0.05, function()
+                hs.eventtap.keyStroke(item.mods, item.key, 0)
+            end)
+        end)
+    end
+
+    hs.timer.doAfter((hopDelay * #actions) + 0.08, function()
+        hs.mouse.absolutePosition(originalPos)
+    end)
+end
+
 --- TandemSpaces:ensureMinimumSpaces([minSpaces])
---- Method
---- Ensures every connected display has at least `minSpaces` standard user spaces.
 function obj:ensureMinimumSpaces(minSpaces)
     local targetMin = minSpaces or self.minSpaces
-    local screens = hs.screen.allScreens()
+    local screens = getOrderedScreens()
     local allSpaces = spaces.allSpaces()
-    local addedAny = false
 
     for _, screen in ipairs(screens) do
-        local uuid = screen:getUUID()
-        local screenSpaces = allSpaces[uuid] or {}
+        local userSpaces = getUserSpacesForScreen(allSpaces, screen:getUUID())
+        if #userSpaces < targetMin then
+            for _ = 1, (targetMin - #userSpaces) do
+                spaces.addSpaceToScreen(screen, false)
+            end
+        end
+    end
 
-        local userSpaceCount = 0
-        for _, spaceID in ipairs(screenSpaces) do
-            if spaces.spaceType(spaceID) == "user" then
-                userSpaceCount = userSpaceCount + 1
+    hs.timer.doAfter(0.5, function()
+        local updatedSpaces = spaces.allSpaces()
+        local needsManualAdd = false
+        for _, screen in ipairs(getOrderedScreens()) do
+            local userSpaces = getUserSpacesForScreen(updatedSpaces, screen:getUUID())
+            if #userSpaces < targetMin then
+                needsManualAdd = true
             end
         end
 
-        local missing = targetMin - userSpaceCount
-        for _ = 1, missing do
-            spaces.addSpaceToScreen(screen, false)
-            addedAny = true
+        if needsManualAdd then
+            spaces.closeMissionControl()
+            hs.alert.show("TandemSpaces: Add Desktop 2 on each monitor via Mission Control (F3)", 4)
         end
-    end
-
-    if addedAny then
-        spaces.closeMissionControl()
-    end
+    end)
 end
 
 --- TandemSpaces:switchToSpace(targetIndex)
---- Method
---- Switches all monitors to the 1-based Space index `targetIndex`.
 function obj:switchToSpace(targetIndex)
     local allSpaces = spaces.allSpaces()
-    local screens = hs.screen.allScreens()
+    local screens = getOrderedScreens()
+    local actions = {}
+    local globalOffset = 0
 
     for _, screen in ipairs(screens) do
-        local uuid = screen:getUUID()
-        local screenSpaces = allSpaces[uuid]
-
-        if screenSpaces and screenSpaces[targetIndex] then
-            spaces.gotoSpace(screenSpaces[targetIndex])
+        local userSpaces = getUserSpacesForScreen(allSpaces, screen:getUUID())
+        if userSpaces[targetIndex] then
+            local globalDesktopNum = globalOffset + targetIndex
+            if globalDesktopNum <= 9 then
+                table.insert(actions, {
+                    screen = screen,
+                    mods = {"ctrl"},
+                    key = tostring(globalDesktopNum)
+                })
+            end
         end
+        globalOffset = globalOffset + #userSpaces
+    end
+
+    if #actions > 0 then
+        sendKeysToScreens(actions, self.hopDelay)
     end
 end
 
 --- TandemSpaces:stepSpace(direction)
---- Method
---- Moves all monitors forward (+1) or backward (-1) by one Space, with optional wrap-around.
 function obj:stepSpace(direction)
     local allSpaces = spaces.allSpaces()
     local activeSpaces = spaces.activeSpaces()
-    local screens = hs.screen.allScreens()
+    local screens = getOrderedScreens()
+    local actions = {}
+    local globalOffset = 0
 
     for _, screen in ipairs(screens) do
         local uuid = screen:getUUID()
-        local screenSpaces = allSpaces[uuid]
+        local userSpaces = getUserSpacesForScreen(allSpaces, uuid)
         local currentSpaceID = activeSpaces[uuid]
+        local total = #userSpaces
 
-        if screenSpaces and #screenSpaces > 0 and currentSpaceID then
-            local currentIndex = nil
-            for i, id in ipairs(screenSpaces) do
+        if total > 0 and currentSpaceID then
+            local currentIndex = 1
+            for i, id in ipairs(userSpaces) do
                 if id == currentSpaceID then
                     currentIndex = i
                     break
                 end
             end
 
-            if currentIndex then
-                local total = #screenSpaces
-                local targetIndex = currentIndex + direction
+            local targetIndex = currentIndex + direction
+            if self.wrapAround then
+                targetIndex = ((targetIndex - 1) % total) + 1
+            else
+                targetIndex = math.max(1, math.min(total, targetIndex))
+            end
 
-                if self.wrapAround then
-                    -- Lua 1-based modulo wrap: maps 0 -> total, and (total + 1) -> 1
-                    targetIndex = ((targetIndex - 1) % total) + 1
-                end
-
-                if targetIndex >= 1 and targetIndex <= total and targetIndex ~= currentIndex then
-                    spaces.gotoSpace(screenSpaces[targetIndex])
+            if targetIndex ~= currentIndex then
+                local globalDesktopNum = globalOffset + targetIndex
+                if globalDesktopNum <= 9 then
+                    table.insert(actions, {
+                        screen = screen,
+                        mods = {"ctrl"},
+                        key = tostring(globalDesktopNum)
+                    })
                 end
             end
         end
+
+        globalOffset = globalOffset + total
+    end
+
+    if #actions > 0 then
+        sendKeysToScreens(actions, self.hopDelay)
     end
 end
 
 --- TandemSpaces:start()
---- Method
---- Runs the initial space check and starts watching for monitor connect/disconnect events.
 function obj:start()
-    -- Initial startup check
     hs.timer.doAfter(self.startupDelay, function()
         self:ensureMinimumSpaces(self.minSpaces)
     end)
 
-    -- Watch for display changes (plugging/unplugging monitors)
     if self._screenWatcher then
         self._screenWatcher:stop()
     end
 
     self._screenWatcher = hs.screen.watcher.new(function()
-        -- Delay slightly so macOS finishes assigning spaces to the newly connected screen
         hs.timer.doAfter(self.screenChangeDelay, function()
             self:ensureMinimumSpaces(self.minSpaces)
         end)
@@ -136,8 +203,6 @@ function obj:start()
 end
 
 --- TandemSpaces:stop()
---- Method
---- Stops the screen watcher.
 function obj:stop()
     if self._screenWatcher then
         self._screenWatcher:stop()
@@ -147,8 +212,6 @@ function obj:stop()
 end
 
 --- TandemSpaces:bindHotkeys(mapping)
---- Method
---- Binds hotkeys for TandemSpaces using standard Spoon mapping conventions.
 function obj:bindHotkeys(mapping)
     local defaults = {
         prev   = { {"ctrl", "alt"}, "left" },
